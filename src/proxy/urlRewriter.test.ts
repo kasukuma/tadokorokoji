@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import {
+  buildClientHookScript,
   isKnownHost,
   isPrivateIp,
   reconstructUpstreamOriginAndReferer,
@@ -102,13 +104,17 @@ test('rewriteJson rewrites hCaptcha image and Discord API URLs', () => {
   assert.equal(out.includes('http://localhost:3000/__host/imgs.hcaptcha.com/challenge/1.jpg'), true);
 });
 
-test('rewriteHtml injects GLOBAL_ENV, postMessage, and iframe hooks', () => {
+test('rewriteHtml strips meta CSP, preserves inline JS identifiers like createBundleUrl(t), and injects client hooks', () => {
   const input =
-    '<html><head><script src="https://js.hcaptcha.com/1/api.js" integrity="sha384-abc"></script></head><body><a href="https://discord.com/login">Login</a></body></html>';
+    '<html><head><meta http-equiv="Content-Security-Policy" content="script-src \'self\'"><style>.bg{background:url(https://cdn.discordapp.com/bg.png)}</style><script src="https://js.hcaptcha.com/1/api.js" integrity="sha384-abc"></script><script>var e="https://api2.hcaptcha.com";function createBundleUrl(t){return e+"/"+t;}</script></head><body><a href="https://discord.com/login">Login</a></body></html>';
   const output = rewriteHtml(input, baseCtx);
 
+  assert.equal(output.includes('Content-Security-Policy'), false);
   assert.equal(output.includes('integrity='), false);
   assert.equal(output.includes('src="/__host/js.hcaptcha.com/1/api.js"'), true);
+  assert.equal(output.includes('http://localhost:3000/__host/api2.hcaptcha.com'), true);
+  assert.equal(output.includes('createBundleUrl(t)'), true);
+  assert.equal(output.includes('url(/__host/cdn.discordapp.com/bg.png)'), true);
   assert.equal(output.includes('href="/login"'), true);
   assert.equal(output.includes('GLOBAL_ENV'), true);
   assert.equal(output.includes('postMessage'), true);
@@ -162,3 +168,62 @@ test('reconstructUpstreamOriginAndReferer maps hCaptcha and Discord referers acc
   assert.equal(dc.origin, 'https://discord.com');
   assert.equal(dc.referer, 'https://discord.com/login');
 });
+
+test('buildClientHookScript rewrites hCaptcha iframe src hash host=localhost even when host is already proxy host', () => {
+  const scriptHtml = buildClientHookScript(baseCtx);
+  const code = scriptHtml.replace(/^<script[^>]*>/, '').replace(/<\/script>$/, '');
+
+  let capturedSrc = '';
+  const fakeWindow: Record<string, unknown> = {
+    fetch: () => {},
+  };
+  fakeWindow.window = fakeWindow;
+
+  class FakeElement {
+    setAttribute(_k: string, v: string): void {
+      capturedSrc = v;
+    }
+  }
+  class FakeIFrame {
+    get src(): string {
+      return capturedSrc;
+    }
+    set src(v: string) {
+      capturedSrc = v;
+    }
+  }
+
+  const sandbox = {
+    window: fakeWindow,
+    location: {
+      host: 'localhost:3000',
+      origin: 'http://localhost:3000',
+      protocol: 'http:',
+    },
+    history: {
+      pushState: () => {},
+      replaceState: () => {},
+    },
+    document: {
+      addEventListener: () => {},
+    },
+    navigator: {},
+    XMLHttpRequest: { prototype: { open: () => {} } },
+    Element: FakeElement,
+    HTMLIFrameElement: FakeIFrame,
+    URL,
+    Request: undefined,
+    Window: undefined,
+  };
+
+  vm.runInNewContext(code, sandbox);
+
+  const iframe = new FakeIFrame();
+  iframe.src =
+    'http://localhost:3000/__host/newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html#frame=checkbox&id=1&host=localhost&origin=http%3A%2F%2Flocalhost%3A3000';
+
+  assert.equal(capturedSrc.includes('host=discord.com'), true);
+  assert.equal(capturedSrc.includes('host=localhost'), false);
+  assert.equal(capturedSrc.includes('origin=http%3A%2F%2Flocalhost%3A3000'), true);
+});
+

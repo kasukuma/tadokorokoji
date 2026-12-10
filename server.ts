@@ -40,13 +40,20 @@ const activeConfig: ProxyConfigState = {
     : [
         'discordapp.com',
         'discordapp.net',
+        'discordcdn.com',
         'discord.gg',
         'discord.media',
         'discordstatus.com',
         'discordsays.com',
+        'discordsez.com',
         'discord.new',
         'discord.gift',
+        'discord.co',
+        'discord.design',
+        'discord.dev',
         'dis.gd',
+        'discordmerch.com',
+        'watchanimeattheoffice.com',
         'hcaptcha.com',
         'challenges.cloudflare.com',
       ],
@@ -194,18 +201,51 @@ function proxyRequest(
   headers['origin'] = mapped.origin;
   headers['referer'] = mapped.referer;
   headers['accept-encoding'] = 'gzip, deflate, br';
-  if (requestBody.length > 0) {
-    headers['content-length'] = String(requestBody.length);
+  const hostHeader = req.get('host') || `localhost:${PORT}`;
+  const proxyHostname = hostHeader.split(':')[0].toLowerCase();
+  const proxyOrigin = `${req.protocol}://${hostHeader}`;
+
+  let finalPath = reqPath;
+  let finalBody = requestBody;
+  const isHcaptchaTarget = targetHost === 'hcaptcha.com' || targetHost.endsWith('.hcaptcha.com');
+
+  if (isHcaptchaTarget) {
+    // Rewrite host=<proxy-host> query param so hCaptcha checksiteconfig/getcaptcha validates against targetDomain
+    finalPath = finalPath.replace(
+      /([?&]host=)([^&]+)/gi,
+      (_m, keyPart: string) => `${keyPart}${encodeURIComponent(activeConfig.targetDomain)}`,
+    );
+
+    if (finalBody.length > 0) {
+      const reqCt = String(req.headers['content-type'] || '').toLowerCase();
+      if (reqCt.includes('application/x-www-form-urlencoded') || reqCt.includes('application/json')) {
+        let bodyStr = finalBody.toString('utf8');
+        const hostsToReplace = Array.from(new Set([proxyHostname, 'localhost', '127.0.0.1']));
+        for (const h of hostsToReplace) {
+          const escaped = h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          bodyStr = bodyStr.replace(
+            new RegExp(`(^|&)host=${escaped}(?=&|$)`, 'gi'),
+            `$1host=${encodeURIComponent(activeConfig.targetDomain)}`,
+          );
+          bodyStr = bodyStr.replace(
+            new RegExp(`("host"\\s*:\\s*")${escaped}(")`, 'gi'),
+            `$1${activeConfig.targetDomain}$2`,
+          );
+        }
+        finalBody = Buffer.from(bodyStr, 'utf8');
+      }
+    }
   }
 
-  const hostHeader = req.get('host') || `localhost:${PORT}`;
-  const proxyOrigin = `${req.protocol}://${hostHeader}`;
+  if (finalBody.length > 0) {
+    headers['content-length'] = String(finalBody.length);
+  }
 
   const upstreamReq = https.request(
     {
       hostname: targetHost,
       port: 443,
-      path: reqPath,
+      path: finalPath,
       method: req.method,
       headers,
       timeout: 20000,
@@ -297,8 +337,8 @@ function proxyRequest(
     }
   });
 
-  if (requestBody.length > 0) {
-    upstreamReq.write(requestBody);
+  if (finalBody.length > 0) {
+    upstreamReq.write(finalBody);
   }
   upstreamReq.end();
 }

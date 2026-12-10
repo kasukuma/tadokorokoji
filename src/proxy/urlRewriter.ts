@@ -332,6 +332,17 @@ export function buildClientHookScript(ctx: RewriteContext): string {
     return false;
   }
 
+  function rewriteHcaptchaHash(urlStr) {
+    if (
+      urlStr.indexOf('/__host/newassets.hcaptcha.com/') !== -1 ||
+      urlStr.indexOf('hcaptcha.html') !== -1 ||
+      urlStr.indexOf('.hcaptcha.com') !== -1
+    ) {
+      return urlStr.replace(/([#&]host=)([^&]+)/gi, '$1' + encodeURIComponent(target));
+    }
+    return urlStr;
+  }
+
   function rewriteUrl(input, keepAbsoluteOrigin) {
     if (typeof input !== 'string') return input;
     var s = input.trim();
@@ -339,10 +350,10 @@ export function buildClientHookScript(ctx: RewriteContext): string {
       return input;
     }
     if (prefix && s.indexOf(prefix + '/') === 0) {
-      return input;
+      return rewriteHcaptchaHash(input);
     }
     if (s.indexOf('/__host/') === 0 || s.indexOf('/__ws/') === 0) {
-      return prefix + s;
+      return rewriteHcaptchaHash(prefix + s);
     }
     if (s.indexOf('//') === 0) {
       try {
@@ -350,12 +361,16 @@ export function buildClientHookScript(ctx: RewriteContext): string {
         var ph = pu.hostname.toLowerCase();
         var pHasSlash = s.slice(2).indexOf('/') !== -1;
         var pSuffix = (pu.pathname === '/' && !pHasSlash) ? (pu.search + pu.hash) : (pu.pathname + pu.search + pu.hash);
+        if (pu.host.toLowerCase() === location.host.toLowerCase()) {
+          pSuffix = rewriteHcaptchaHash(pSuffix);
+          return keepAbsoluteOrigin ? ('//' + location.host + (pSuffix || (pHasSlash ? '/' : ''))) : (pSuffix || '/');
+        }
         if (ph === target) {
           var relTarget = prefix + (pSuffix || (pHasSlash ? '/' : ''));
           return keepAbsoluteOrigin ? ('//' + location.host + relTarget) : (relTarget || '/');
         }
         if (isKnownHost(ph)) {
-          var relComp = prefix + '/__host/' + ph + pSuffix;
+          var relComp = rewriteHcaptchaHash(prefix + '/__host/' + ph + pSuffix);
           return keepAbsoluteOrigin ? ('//' + location.host + relComp) : relComp;
         }
       } catch (e) {}
@@ -367,6 +382,9 @@ export function buildClientHookScript(ctx: RewriteContext): string {
         var h = u.hostname.toLowerCase();
         var hasSlash = /^https?:\\/\\/[^/?#]+\\//i.test(s);
         var suffix = (u.pathname === '/' && !hasSlash) ? (u.search + u.hash) : (u.pathname + u.search + u.hash);
+        if (h === 'newassets.hcaptcha.com' || h.endsWith('.hcaptcha.com') || suffix.indexOf('/__host/newassets.hcaptcha.com/') !== -1 || suffix.indexOf('hcaptcha.html') !== -1) {
+          suffix = suffix.replace(/([#&]host=)([^&]+)/gi, '$1' + encodeURIComponent(target));
+        }
         if (u.host.toLowerCase() === location.host.toLowerCase()) {
           return keepAbsoluteOrigin ? (location.origin + (suffix || (hasSlash ? '/' : ''))) : (suffix || '/');
         }
@@ -599,7 +617,37 @@ export function buildClientHookScript(ctx: RewriteContext): string {
 export function rewriteHtml(html: string, ctx: RewriteContext): string {
   let output = html;
 
+  if (ctx.flags.stripSecurityHeaders) {
+    // Strip <meta http-equiv="Content-Security-Policy"> tags (used by hCaptcha static HTML)
+    output = output.replace(
+      /<meta\b[^>]*\bhttp-equiv\s*=\s*(?:["']?Content-Security-Policy(?:-Report-Only)?["']?)[^>]*>/gi,
+      '',
+    );
+  }
+
   if (ctx.flags.rewriteHtmlCssUrls) {
+    // Extract <script>...</script> blocks first so HTML/CSS regexes (especially CSS url(...))
+    // never mutate JavaScript identifiers like createBundleUrl(t).
+    const scriptBlocks: string[] = [];
+    output = output.replace(
+      /(<script\b[^>]*>)([\s\S]*?)(<\/script>)/gi,
+      (_m, openTag: string, body: string, closeTag: string) => {
+        let nextOpenTag = openTag.replace(/\s+integrity=(["'])[^"']*\1/gi, '');
+        nextOpenTag = nextOpenTag.replace(
+          /\b(src)=(["'])([^"']+)\2/gi,
+          (_am, attr: string, quote: string, url: string) =>
+            `${attr}=${quote}${toProxyUrl(url, ctx)}${quote}`,
+        );
+        const nextBody =
+          !body.trim() || openTag.includes('data-relaygate-hook')
+            ? body
+            : rewriteJavaScript(body, ctx);
+        const idx = scriptBlocks.length;
+        scriptBlocks.push(`${nextOpenTag}${nextBody}${closeTag}`);
+        return `\u0000__RELAY_SCRIPT_${idx}__\u0000`;
+      },
+    );
+
     output = output.replace(/\s+integrity=(["'])[^"']*\1/gi, '');
 
     output = output.replace(
@@ -629,10 +677,18 @@ export function rewriteHtml(html: string, ctx: RewriteContext): string {
       return `srcset=${quote}${rewritten}${quote}`;
     });
 
-    output = output.replace(/url\(\s*(["']?)([^)"']+)\1\s*\)/gi, (_m, quote: string, url: string) => {
-      const rewritten = toProxyUrl(url, ctx);
-      return `url(${quote}${rewritten}${quote})`;
-    });
+    output = output.replace(
+      /(^|[^a-zA-Z0-9_$-])url\(\s*(["']?)([^)"']+)\2\s*\)/gi,
+      (_m, boundary: string, quote: string, url: string) => {
+        const rewritten = toProxyUrl(url, ctx);
+        return `${boundary}url(${quote}${rewritten}${quote})`;
+      },
+    );
+
+    output = output.replace(
+      /\u0000__RELAY_SCRIPT_(\d+)__\u0000/g,
+      (_m, idxStr: string) => scriptBlocks[Number(idxStr)] ?? '',
+    );
   }
 
   if (ctx.flags.injectClientHook) {
@@ -654,10 +710,13 @@ export function rewriteCss(css: string, ctx: RewriteContext): string {
     return css;
   }
 
-  let output = css.replace(/url\(\s*(["']?)([^)"']+)\1\s*\)/gi, (_m, quote: string, url: string) => {
-    const rewritten = toProxyUrl(url, ctx);
-    return `url(${quote}${rewritten}${quote})`;
-  });
+  let output = css.replace(
+    /(^|[^a-zA-Z0-9_$-])url\(\s*(["']?)([^)"']+)\2\s*\)/gi,
+    (_m, boundary: string, quote: string, url: string) => {
+      const rewritten = toProxyUrl(url, ctx);
+      return `${boundary}url(${quote}${rewritten}${quote})`;
+    },
+  );
 
   output = output.replace(/@import\s+(["'])([^"']+)\1/gi, (_m, quote: string, url: string) => {
     const rewritten = toProxyUrl(url, ctx);

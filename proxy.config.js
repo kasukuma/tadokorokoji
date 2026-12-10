@@ -1,7 +1,7 @@
 /**
  * プロキシ対象ドメイン設定 (.js)
  * ここに記載した targetDomain と companionDomains を変更するだけで、
- * Discord 本体・CDN・Gateway WebSocket・hCaptcha までまとめて / から中継されます。
+ * Discord 関連の全ドメインと hCaptcha・Cloudflare チャレンジが / からまとめて中継されます。
  */
 export const proxyConfig = {
   targetDomain: 'discord.com',
@@ -10,15 +10,22 @@ export const proxyConfig = {
     // Discord 関連ドメイン (*.discord.com は targetDomain 配下として自動許可)
     'discordapp.com',
     'discordapp.net',
+    'discordcdn.com',
     'discord.gg',
     'discord.media',
     'discordstatus.com',
     'discordsays.com',
+    'discordsez.com',
     'discord.new',
     'discord.gift',
+    'discord.co',
+    'discord.design',
+    'discord.dev',
     'dis.gd',
+    'discordmerch.com',
+    'watchanimeattheoffice.com',
 
-    // hCaptcha 関連ドメイン (js.hcaptcha.com, newassets.hcaptcha.com, api.hcaptcha.com, api2.hcaptcha.com, imgs*.hcaptcha.com 等)
+    // hCaptcha 関連ドメイン (js / newassets / api / api2 / imgs* / cloudflare / accounts / pst-issuer / sentry 等)
     'hcaptcha.com',
 
     // Cloudflare チャレンジ関連
