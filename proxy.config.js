@@ -24,7 +24,7 @@ export const proxyConfig = {
     'dis.gd',
     'discordmerch.com',
     'watchanimeattheoffice.com',
-    'hcapcha.com',
+    'hcaptcha.com',
     // Cloudflare チャレンジ関連
     'challenges.cloudflare.com',
   ],
