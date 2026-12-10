@@ -1,5 +1,6 @@
 import dns from 'node:dns/promises';
 import http from 'node:http';
+import http2 from 'node:http2';
 import https from 'node:https';
 import tls from 'node:tls';
 import zlib from 'node:zlib';
@@ -7,9 +8,9 @@ import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
 import defaultProxyConfig from './proxy.config.js';
 import {
+  buildUpstreamRequestHeaders,
   isKnownHost,
   isPrivateIp,
-  reconstructUpstreamOriginAndReferer,
   rewriteCss,
   rewriteHtml,
   rewriteJavaScript,
@@ -106,6 +107,102 @@ function normalizeProxyPath(rawPath: string | undefined): string {
   return '/' + withLeadingSlash.replace(/^\/+/, '');
 }
 
+const CHROME_TLS_CIPHERS = [
+  'TLS_AES_128_GCM_SHA256',
+  'TLS_AES_256_GCM_SHA384',
+  'TLS_CHACHA20_POLY1305_SHA256',
+  'ECDHE-ECDSA-AES128-GCM-SHA256',
+  'ECDHE-RSA-AES128-GCM-SHA256',
+  'ECDHE-ECDSA-AES256-GCM-SHA384',
+  'ECDHE-RSA-AES256-GCM-SHA384',
+  'ECDHE-ECDSA-CHACHA20-POLY1305',
+  'ECDHE-RSA-CHACHA20-POLY1305',
+].join(':');
+
+const CHROME_TLS_SIGALGS = [
+  'ecdsa_secp256r1_sha256',
+  'rsa_pss_rsae_sha256',
+  'rsa_pkcs1_sha256',
+  'ecdsa_secp384r1_sha384',
+  'rsa_pss_rsae_sha384',
+  'rsa_pkcs1_sha384',
+  'rsa_pss_rsae_sha512',
+  'rsa_pkcs1_sha512',
+].join(':');
+
+const CHROME_ECDH_CURVE = 'X25519:prime256v1:secp384r1';
+
+const tlsSessionCache = new Map<string, Buffer>();
+const http2SessionPool = new Map<string, http2.ClientHttp2Session>();
+const http1FallbackHosts = new Set<string>();
+
+const httpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 64,
+  minVersion: 'TLSv1.2',
+  maxVersion: 'TLSv1.3',
+  ciphers: CHROME_TLS_CIPHERS,
+  ecdhCurve: CHROME_ECDH_CURVE,
+  sigalgs: CHROME_TLS_SIGALGS,
+  honorCipherOrder: false,
+  ALPNProtocols: ['http/1.1'],
+});
+
+function rememberTlsSession(key: string, session: Buffer): void {
+  if (tlsSessionCache.size >= 64 && !tlsSessionCache.has(key)) {
+    const firstKey = tlsSessionCache.keys().next().value;
+    if (firstKey) tlsSessionCache.delete(firstKey);
+  }
+  tlsSessionCache.set(key, session);
+}
+
+function getHttp2Session(host: string): http2.ClientHttp2Session {
+  const existing = http2SessionPool.get(host);
+  if (existing && !existing.closed && !existing.destroyed) {
+    return existing;
+  }
+
+  const cachedSession = tlsSessionCache.get(`h2:${host}`);
+  const client = http2.connect(`https://${host}`, {
+    minVersion: 'TLSv1.2',
+    maxVersion: 'TLSv1.3',
+    ciphers: CHROME_TLS_CIPHERS,
+    ecdhCurve: CHROME_ECDH_CURVE,
+    sigalgs: CHROME_TLS_SIGALGS,
+    honorCipherOrder: false,
+    ALPNProtocols: ['h2', 'http/1.1'],
+    ...(cachedSession ? { session: cachedSession } : {}),
+  });
+
+  client.on('connect', (_session, socket) => {
+    const tlsSock = socket as tls.TLSSocket;
+    if (typeof tlsSock.on === 'function') {
+      tlsSock.on('session', (ticket: Buffer) => rememberTlsSession(`h2:${host}`, ticket));
+    }
+    if (tlsSock.alpnProtocol && tlsSock.alpnProtocol !== 'h2') {
+      http1FallbackHosts.add(host);
+    }
+  });
+
+  client.setTimeout(60000, () => {
+    if (!client.closed && !client.destroyed) {
+      client.close();
+    }
+  });
+
+  const cleanup = (): void => {
+    if (http2SessionPool.get(host) === client) {
+      http2SessionPool.delete(host);
+    }
+  };
+  client.on('close', cleanup);
+  client.on('goaway', cleanup);
+  client.on('error', cleanup);
+
+  http2SessionPool.set(host, client);
+  return client;
+}
+
 function decompressBuffer(buffer: Buffer, encodingHeader: string | string[] | undefined): Buffer {
   const encoding = (Array.isArray(encodingHeader) ? encodingHeader[0] : encodingHeader || '')
     .toLowerCase()
@@ -114,6 +211,9 @@ function decompressBuffer(buffer: Buffer, encodingHeader: string | string[] | un
     if (encoding === 'gzip') return zlib.gunzipSync(buffer);
     if (encoding === 'deflate') return zlib.inflateSync(buffer);
     if (encoding === 'br') return zlib.brotliDecompressSync(buffer);
+    if (encoding === 'zstd' && typeof zlib.zstdDecompressSync === 'function') {
+      return zlib.zstdDecompressSync(buffer);
+    }
   } catch {
     return buffer;
   }
@@ -163,6 +263,145 @@ function readRawRequestBody(req: Request): Promise<Buffer> {
   });
 }
 
+function handleUpstreamResponse(
+  statusCode: number,
+  rawUpstreamHeaders: Record<string, string | string[] | undefined>,
+  upstreamStream: NodeJS.ReadableStream,
+  res: Response,
+  proxyOrigin: string,
+): void {
+  const ctx = getRewriteContext(proxyOrigin);
+  const contentType = String(rawUpstreamHeaders['content-type'] || 'application/octet-stream');
+  const lowerCt = contentType.toLowerCase();
+  const isHtml = lowerCt.includes('text/html');
+  const isCss = lowerCt.includes('text/css');
+  const isJs = lowerCt.includes('javascript') || lowerCt.includes('ecmascript');
+  const isJson = lowerCt.includes('application/json');
+
+  const headerRewrite = rewriteResponseHeaders(rawUpstreamHeaders, ctx);
+
+  if (headerRewrite.headers['access-control-allow-origin']) {
+    headerRewrite.headers['access-control-allow-origin'] = proxyOrigin;
+    headerRewrite.headers['access-control-allow-credentials'] = 'true';
+  }
+
+  if (!isHtml && !isCss && !isJs && !isJson) {
+    const passthroughHeaders = { ...headerRewrite.headers };
+    if (rawUpstreamHeaders['content-encoding']) {
+      passthroughHeaders['content-encoding'] = rawUpstreamHeaders['content-encoding'];
+    }
+    if (rawUpstreamHeaders['content-length']) {
+      passthroughHeaders['content-length'] = rawUpstreamHeaders['content-length'];
+    }
+    for (const [k, v] of Object.entries(passthroughHeaders)) {
+      res.setHeader(k, v);
+    }
+    res.status(statusCode);
+    upstreamStream.pipe(res);
+    return;
+  }
+
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let overflowed = false;
+  upstreamStream.on('data', (chunk: Buffer) => {
+    total += chunk.length;
+    if (total <= MAX_BODY_BYTES) {
+      chunks.push(chunk);
+    } else {
+      overflowed = true;
+    }
+  });
+
+  upstreamStream.on('end', () => {
+    if (overflowed) {
+      if (!res.headersSent) {
+        res.status(502).type('text/plain').send('Upstream response exceeded buffer limit');
+      }
+      return;
+    }
+
+    for (const [k, v] of Object.entries(headerRewrite.headers)) {
+      res.setHeader(k, v);
+    }
+
+    if (statusCode === 204 || statusCode === 304 || chunks.length === 0) {
+      res.status(statusCode).end();
+      return;
+    }
+
+    const rawBuffer = decompressBuffer(Buffer.concat(chunks), rawUpstreamHeaders['content-encoding']);
+    const text = rawBuffer.toString('utf8');
+
+    let rewritten = text;
+    if (isHtml) {
+      rewritten = rewriteHtml(text, ctx);
+    } else if (isCss) {
+      rewritten = rewriteCss(text, ctx);
+    } else if (isJs) {
+      rewritten = rewriteJavaScript(text, ctx);
+    } else if (isJson) {
+      rewritten = rewriteJson(text, ctx);
+    }
+
+    res.status(statusCode).send(Buffer.from(rewritten, 'utf8'));
+  });
+}
+
+function proxyRequestHttp1(
+  targetHost: string,
+  finalPath: string,
+  method: string,
+  headers: Record<string, string | string[]>,
+  finalBody: Buffer,
+  res: Response,
+  proxyOrigin: string,
+): void {
+  const h1Headers: Record<string, string | string[]> = {
+    ...headers,
+    host: targetHost,
+  };
+  if (finalBody.length > 0) {
+    h1Headers['content-length'] = String(finalBody.length);
+  }
+
+  const upstreamReq = https.request(
+    {
+      hostname: targetHost,
+      port: 443,
+      path: finalPath,
+      method,
+      headers: h1Headers,
+      agent: httpsAgent,
+      timeout: 20000,
+    },
+    (upstreamRes) => {
+      handleUpstreamResponse(
+        upstreamRes.statusCode || 200,
+        upstreamRes.headers as Record<string, string | string[] | undefined>,
+        upstreamRes,
+        res,
+        proxyOrigin,
+      );
+    },
+  );
+
+  upstreamReq.on('timeout', () => {
+    upstreamReq.destroy(new Error('Upstream connection timed out'));
+  });
+
+  upstreamReq.on('error', (err) => {
+    if (!res.headersSent) {
+      res.status(502).type('text/plain; charset=utf-8').send(`Proxy error: ${err.message}`);
+    }
+  });
+
+  if (finalBody.length > 0) {
+    upstreamReq.write(finalBody);
+  }
+  upstreamReq.end();
+}
+
 function proxyRequest(
   targetHost: string,
   reqPath: string,
@@ -170,37 +409,14 @@ function proxyRequest(
   res: Response,
   requestBody: Buffer,
 ): void {
-  const headers: Record<string, string | string[]> = {};
-  for (const [k, v] of Object.entries(req.headers)) {
-    if (!v) continue;
-    const lower = k.toLowerCase();
-    if (
-      lower === 'host' ||
-      lower === 'connection' ||
-      lower === 'content-length' ||
-      lower === 'accept-encoding' ||
-      lower === 'origin' ||
-      lower === 'referer' ||
-      lower === 'x-forwarded-for' ||
-      lower === 'x-forwarded-host' ||
-      lower === 'x-forwarded-proto'
-    ) {
-      continue;
-    }
-    headers[k] = v;
-  }
-
-  const mapped = reconstructUpstreamOriginAndReferer(
-    typeof req.headers.referer === 'string' ? req.headers.referer : undefined,
+  const headers = buildUpstreamRequestHeaders({
+    rawHeaders: req.headers as Record<string, string | string[] | undefined>,
+    method: req.method,
     targetHost,
-    activeConfig.targetDomain,
-    activeConfig.companionDomains,
-  );
+    primaryTargetDomain: activeConfig.targetDomain,
+    companionDomains: activeConfig.companionDomains,
+  });
 
-  headers['host'] = targetHost;
-  headers['origin'] = mapped.origin;
-  headers['referer'] = mapped.referer;
-  headers['accept-encoding'] = 'gzip, deflate, br';
   const hostHeader = req.get('host') || `localhost:${PORT}`;
   const proxyHostname = hostHeader.split(':')[0].toLowerCase();
   const proxyOrigin = `${req.protocol}://${hostHeader}`;
@@ -237,110 +453,72 @@ function proxyRequest(
     }
   }
 
-  if (finalBody.length > 0) {
-    headers['content-length'] = String(finalBody.length);
+  if (http1FallbackHosts.has(targetHost)) {
+    proxyRequestHttp1(targetHost, finalPath, req.method, headers, finalBody, res, proxyOrigin);
+    return;
   }
 
-  const upstreamReq = https.request(
-    {
-      hostname: targetHost,
-      port: 443,
-      path: finalPath,
-      method: req.method,
-      headers,
-      timeout: 20000,
-    },
-    (upstreamRes) => {
-      const ctx = getRewriteContext(proxyOrigin);
-      const contentType = String(upstreamRes.headers['content-type'] || 'application/octet-stream');
-      const lowerCt = contentType.toLowerCase();
-      const isHtml = lowerCt.includes('text/html');
-      const isCss = lowerCt.includes('text/css');
-      const isJs =
-        lowerCt.includes('javascript') ||
-        lowerCt.includes('ecmascript');
-      const isJson = lowerCt.includes('application/json');
+  const session = getHttp2Session(targetHost);
+  const h2Headers: http2.OutgoingHttpHeaders = {
+    ':method': req.method,
+    ':path': finalPath,
+    ':authority': targetHost,
+    ':scheme': 'https',
+    ...headers,
+  };
+  if (finalBody.length > 0) {
+    h2Headers['content-length'] = String(finalBody.length);
+  }
 
-      const headerRewrite = rewriteResponseHeaders(
-        upstreamRes.headers as Record<string, string | string[] | undefined>,
-        ctx,
-      );
+  let h2Req: http2.ClientHttp2Stream;
+  try {
+    h2Req = session.request(h2Headers);
+  } catch {
+    http1FallbackHosts.add(targetHost);
+    proxyRequestHttp1(targetHost, finalPath, req.method, headers, finalBody, res, proxyOrigin);
+    return;
+  }
 
-      if (headerRewrite.headers['access-control-allow-origin']) {
-        headerRewrite.headers['access-control-allow-origin'] = proxyOrigin;
-        headerRewrite.headers['access-control-allow-credentials'] = 'true';
-      }
-
-      if (!isHtml && !isCss && !isJs && !isJson) {
-        const passthroughHeaders = { ...headerRewrite.headers };
-        if (upstreamRes.headers['content-encoding']) {
-          passthroughHeaders['content-encoding'] = upstreamRes.headers['content-encoding'];
-        }
-        if (upstreamRes.headers['content-length']) {
-          passthroughHeaders['content-length'] = upstreamRes.headers['content-length'];
-        }
-        for (const [k, v] of Object.entries(passthroughHeaders)) {
-          res.setHeader(k, v);
-        }
-        res.status(upstreamRes.statusCode || 200);
-        upstreamRes.pipe(res);
-        return;
-      }
-
-      const chunks: Buffer[] = [];
-      let total = 0;
-      let overflowed = false;
-      upstreamRes.on('data', (chunk: Buffer) => {
-        total += chunk.length;
-        if (total <= MAX_BODY_BYTES) {
-          chunks.push(chunk);
-        } else {
-          overflowed = true;
-        }
-      });
-
-      upstreamRes.on('end', () => {
-        if (overflowed) {
-          res.status(502).type('text/plain').send('Upstream response exceeded buffer limit');
-          return;
-        }
-
-        const rawBuffer = decompressBuffer(Buffer.concat(chunks), upstreamRes.headers['content-encoding']);
-        const text = rawBuffer.toString('utf8');
-
-        let rewritten = text;
-        if (isHtml) {
-          rewritten = rewriteHtml(text, ctx);
-        } else if (isCss) {
-          rewritten = rewriteCss(text, ctx);
-        } else if (isJs) {
-          rewritten = rewriteJavaScript(text, ctx);
-        } else if (isJson) {
-          rewritten = rewriteJson(text, ctx);
-        }
-
-        for (const [k, v] of Object.entries(headerRewrite.headers)) {
-          res.setHeader(k, v);
-        }
-        res.status(upstreamRes.statusCode || 200).send(Buffer.from(rewritten, 'utf8'));
-      });
-    },
-  );
-
-  upstreamReq.on('timeout', () => {
-    upstreamReq.destroy(new Error('Upstream connection timed out'));
+  let gotResponse = false;
+  h2Req.setTimeout(20000, () => {
+    h2Req.close(http2.constants.NGHTTP2_CANCEL);
+    if (!res.headersSent) {
+      res.status(504).type('text/plain; charset=utf-8').send('Proxy timeout');
+    }
   });
 
-  upstreamReq.on('error', (err) => {
-    if (!res.headersSent) {
+  h2Req.on('response', (upstreamHeaders) => {
+    gotResponse = true;
+    const statusCode = Number(upstreamHeaders[':status'] || 200);
+    handleUpstreamResponse(
+      statusCode,
+      upstreamHeaders as Record<string, string | string[] | undefined>,
+      h2Req,
+      res,
+      proxyOrigin,
+    );
+  });
+
+  h2Req.on('error', (err) => {
+    if (!gotResponse && !res.headersSent) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (
+        code === 'ERR_HTTP2_SESSION_ERROR' ||
+        code === 'ERR_HTTP2_CONNECT_ERROR' ||
+        h2Req.rstCode === http2.constants.NGHTTP2_HTTP_1_1_REQUIRED
+      ) {
+        http1FallbackHosts.add(targetHost);
+        proxyRequestHttp1(targetHost, finalPath, req.method, headers, finalBody, res, proxyOrigin);
+        return;
+      }
       res.status(502).type('text/plain; charset=utf-8').send(`Proxy error: ${err.message}`);
     }
   });
 
   if (finalBody.length > 0) {
-    upstreamReq.write(finalBody);
+    h2Req.write(finalBody);
   }
-  upstreamReq.end();
+  h2Req.end();
 }
 
 const app = express();
@@ -384,15 +562,42 @@ server.on('upgrade', async (req, socket, head) => {
 
   try {
     const verifiedHost = await assertPublicHost(candidateHost);
+    const cachedWsSession = tlsSessionCache.get(`ws:${verifiedHost}`);
     const upstreamSocket = tls.connect(
       {
         host: verifiedHost,
         port: 443,
         servername: verifiedHost,
+        minVersion: 'TLSv1.2',
+        maxVersion: 'TLSv1.3',
+        ciphers: CHROME_TLS_CIPHERS,
+        ecdhCurve: CHROME_ECDH_CURVE,
+        sigalgs: CHROME_TLS_SIGALGS,
+        honorCipherOrder: false,
+        ALPNProtocols: ['http/1.1'],
+        ...(cachedWsSession ? { session: cachedWsSession } : {}),
       },
       () => {
+        const strippedWsHeaders = new Set([
+          'host',
+          'origin',
+          'x-forwarded-for',
+          'x-forwarded-host',
+          'x-forwarded-proto',
+          'x-forwarded-port',
+          'x-real-ip',
+          'forwarded',
+          'via',
+          'cdn-loop',
+          'x-cloud-trace-context',
+          'traceparent',
+          'tracestate',
+        ]);
         const headerLines = Object.entries(req.headers)
-          .filter(([k]) => !['host', 'origin'].includes(k.toLowerCase()))
+          .filter(([k]) => {
+            const lower = k.toLowerCase();
+            return !strippedWsHeaders.has(lower) && !lower.startsWith('cf-');
+          })
           .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`)
           .join('\r\n');
 
@@ -410,6 +615,7 @@ server.on('upgrade', async (req, socket, head) => {
       },
     );
 
+    upstreamSocket.on('session', (ticket: Buffer) => rememberTlsSession(`ws:${verifiedHost}`, ticket));
     upstreamSocket.on('error', () => socket.destroy());
     socket.on('error', () => upstreamSocket.destroy());
   } catch {

@@ -761,6 +761,7 @@ export function rewriteResponseHeaders(
   for (const [rawKey, rawVal] of Object.entries(rawHeaders)) {
     if (rawVal === undefined) continue;
     const key = rawKey.toLowerCase();
+    if (key.startsWith(':')) continue;
 
     if (HOP_BY_HOP_HEADERS.has(key)) {
       strippedHeaders.push(key);
@@ -857,3 +858,120 @@ export function reconstructUpstreamOriginAndReferer(
     referer: `https://${primaryTargetDomain}/`,
   };
 }
+
+function getRegistrableSite(host: string): string {
+  const parts = host.toLowerCase().split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  return parts.slice(-2).join('.');
+}
+
+export function computeSecFetchSite(
+  originOrRefererHost: string | undefined,
+  targetHost: string,
+): 'none' | 'same-origin' | 'same-site' | 'cross-site' {
+  if (!originOrRefererHost) return 'none';
+  const fromHost = originOrRefererHost.trim().toLowerCase();
+  const toHost = targetHost.trim().toLowerCase();
+  if (!fromHost) return 'none';
+  if (fromHost === toHost) return 'same-origin';
+  if (getRegistrableSite(fromHost) === getRegistrableSite(toHost)) return 'same-site';
+  return 'cross-site';
+}
+
+const STRIPPED_UPSTREAM_REQUEST_HEADERS = new Set([
+  'host',
+  'connection',
+  'keep-alive',
+  'proxy-connection',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'content-length',
+  'accept-encoding',
+  'origin',
+  'referer',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-forwarded-port',
+  'x-forwarded-server',
+  'x-real-ip',
+  'forwarded',
+  'via',
+  'cdn-loop',
+  'x-cloud-trace-context',
+  'traceparent',
+  'tracestate',
+]);
+
+export function buildUpstreamRequestHeaders(params: {
+  rawHeaders: Record<string, string | string[] | undefined>;
+  method: string;
+  targetHost: string;
+  primaryTargetDomain: string;
+  companionDomains: string[];
+}): Record<string, string | string[]> {
+  const headers: Record<string, string | string[]> = {};
+
+  for (const [rawKey, val] of Object.entries(params.rawHeaders)) {
+    if (val === undefined) continue;
+    const lower = rawKey.toLowerCase();
+    if (lower.startsWith(':')) continue;
+    if (STRIPPED_UPSTREAM_REQUEST_HEADERS.has(lower) || lower.startsWith('cf-')) {
+      continue;
+    }
+    headers[lower] = val;
+  }
+
+  const rawReferer =
+    typeof params.rawHeaders.referer === 'string'
+      ? params.rawHeaders.referer
+      : Array.isArray(params.rawHeaders.referer)
+        ? params.rawHeaders.referer[0]
+        : undefined;
+  const rawOrigin =
+    typeof params.rawHeaders.origin === 'string'
+      ? params.rawHeaders.origin
+      : Array.isArray(params.rawHeaders.origin)
+        ? params.rawHeaders.origin[0]
+        : undefined;
+
+  const mapped = reconstructUpstreamOriginAndReferer(
+    rawReferer,
+    params.targetHost,
+    params.primaryTargetDomain,
+    params.companionDomains,
+  );
+
+  const upperMethod = (params.method || 'GET').toUpperCase();
+  const isMutating = upperMethod !== 'GET' && upperMethod !== 'HEAD' && upperMethod !== 'OPTIONS';
+
+  if (rawOrigin !== undefined || isMutating) {
+    headers['origin'] = mapped.origin;
+  }
+
+  if (rawReferer) {
+    headers['referer'] = mapped.referer;
+  }
+
+  if (headers['sec-fetch-site'] !== undefined || headers['sec-fetch-mode'] !== undefined) {
+    let refHost: string | undefined;
+    try {
+      if (rawReferer) {
+        refHost = new URL(mapped.referer).hostname;
+      } else if (rawOrigin) {
+        refHost = new URL(mapped.origin).hostname;
+      }
+    } catch {
+      refHost = undefined;
+    }
+    headers['sec-fetch-site'] = computeSecFetchSite(refHost, params.targetHost);
+  }
+
+  headers['accept-encoding'] = 'gzip, deflate, br, zstd';
+  return headers;
+}
+

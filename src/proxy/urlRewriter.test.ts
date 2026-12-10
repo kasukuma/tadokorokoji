@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {
   buildClientHookScript,
+  buildUpstreamRequestHeaders,
+  computeSecFetchSite,
   isKnownHost,
   isPrivateIp,
   reconstructUpstreamOriginAndReferer,
@@ -226,4 +228,85 @@ test('buildClientHookScript rewrites hCaptcha iframe src hash host=localhost eve
   assert.equal(capturedSrc.includes('host=localhost'), false);
   assert.equal(capturedSrc.includes('origin=http%3A%2F%2Flocalhost%3A3000'), true);
 });
+
+test('computeSecFetchSite accurately distinguishes same-origin, same-site, and cross-site', () => {
+  assert.equal(computeSecFetchSite(undefined, 'discord.com'), 'none');
+  assert.equal(computeSecFetchSite('discord.com', 'discord.com'), 'same-origin');
+  assert.equal(computeSecFetchSite('discord.com', 'ptb.discord.com'), 'same-site');
+  assert.equal(computeSecFetchSite('discord.com', 'cdn.discordapp.com'), 'cross-site');
+});
+
+test('buildUpstreamRequestHeaders strips Cloud Run/proxy headers and aligns Origin, Referer, and Sec-Fetch-Site', () => {
+  const navGet = buildUpstreamRequestHeaders({
+    rawHeaders: {
+      host: 'ais-dev.run.app',
+      'user-agent': 'Mozilla/5.0',
+      'x-cloud-trace-context': 'abc/123',
+      'x-forwarded-for': '1.2.3.4',
+      forwarded: 'for=1.2.3.4',
+      'cf-connecting-ip': '1.2.3.4',
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-mode': 'navigate',
+    },
+    method: 'GET',
+    targetHost: 'discord.com',
+    primaryTargetDomain: 'discord.com',
+    companionDomains: baseCtx.companionDomains,
+  });
+
+  assert.equal(navGet['origin'], undefined);
+  assert.equal(navGet['referer'], undefined);
+  assert.equal(navGet['x-cloud-trace-context'], undefined);
+  assert.equal(navGet['x-forwarded-for'], undefined);
+  assert.equal(navGet['forwarded'], undefined);
+  assert.equal(navGet['cf-connecting-ip'], undefined);
+  assert.equal(navGet['sec-fetch-site'], 'none');
+  assert.equal(navGet['accept-encoding'], 'gzip, deflate, br, zstd');
+
+  const cdnAsset = buildUpstreamRequestHeaders({
+    rawHeaders: {
+      referer: 'http://localhost:3000/login',
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-mode': 'no-cors',
+    },
+    method: 'GET',
+    targetHost: 'cdn.discordapp.com',
+    primaryTargetDomain: 'discord.com',
+    companionDomains: baseCtx.companionDomains,
+  });
+
+  assert.equal(cdnAsset['referer'], 'https://discord.com/login');
+  assert.equal(cdnAsset['sec-fetch-site'], 'cross-site');
+  assert.equal(cdnAsset['origin'], undefined);
+
+  const loginPost = buildUpstreamRequestHeaders({
+    rawHeaders: {
+      origin: 'http://localhost:3000',
+      referer: 'http://localhost:3000/login',
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-mode': 'cors',
+    },
+    method: 'POST',
+    targetHost: 'discord.com',
+    primaryTargetDomain: 'discord.com',
+    companionDomains: baseCtx.companionDomains,
+  });
+
+  assert.equal(loginPost['origin'], 'https://discord.com');
+  assert.equal(loginPost['referer'], 'https://discord.com/login');
+  assert.equal(loginPost['sec-fetch-site'], 'same-origin');
+});
+
+test('rewriteResponseHeaders skips HTTP/2 pseudo-headers such as :status', () => {
+  const res = rewriteResponseHeaders(
+    {
+      ':status': '200',
+      'content-type': 'application/json',
+    },
+    baseCtx,
+  );
+  assert.equal(res.headers[':status'], undefined);
+  assert.equal(res.headers['content-type'], 'application/json');
+});
+
 
