@@ -24,10 +24,6 @@ export const proxyConfig = {
     'dis.gd',
     'discordmerch.com',
     'watchanimeattheoffice.com',
-
-    // hCaptcha 関連ドメイン (js / newassets / api / api2 / imgs* / cloudflare / accounts / pst-issuer / sentry 等)
-    'hcaptcha.com',
-
     // Cloudflare チャレンジ関連
     'challenges.cloudflare.com',
   ],
