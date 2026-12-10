@@ -1,0 +1,6 @@
+{
+  "name": "RelayGate — Domain Reverse Proxy Console",
+  "description": "Configurable .js reverse proxy and HTML/WebSocket relay console built for discord.com and custom domains.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
